@@ -1,5 +1,13 @@
 const { response } = require('express');
-const { Order, Stock, Config, Client, Points, Recommendation } = require('../models');
+const {
+	Order,
+	Stock,
+	Config,
+	Client,
+	Points,
+	Recommendation,
+	CashierSession,
+} = require('../models');
 const { getTokenData } = require('../helpers');
 const { logger, controllerLogger } = require('../helpers/logger');
 const {
@@ -847,6 +855,12 @@ const deleteOrder = async (req, res = response) => {
 			id,
 			{ state: false },
 			{ new: true }
+		);
+
+		// 1.1 Quitamos la orden de las sesiones de caja asociadas
+		await CashierSession.updateMany(
+			{ $or: [{ localOrder: id }, { deliveryOrder: id }] },
+			{ $pull: { localOrder: id, deliveryOrder: id } }
 		);
 
 		const orderItems = order?.orderItems;

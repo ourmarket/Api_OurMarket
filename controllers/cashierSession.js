@@ -1,4 +1,5 @@
 const { response } = require('express');
+const mongoose = require('mongoose');
 const { CashierSession, Order } = require('../models');
 const { getTokenData } = require('../helpers');
 const { logger } = require('../helpers/logger');
@@ -48,11 +49,22 @@ const getCashierSession = async (req, res = response) => {
 			'phone',
 		]);
 
+		if (!session) {
+			return res.status(404).json({
+				ok: false,
+				status: 404,
+				msg: 'Sesión de caja no encontrada',
+			});
+		}
+
 		if (orders === 'all') {
 			const allOrders = [];
 			for (const order of session.localOrder) {
-				const dataOrder = await Order.findById(order);
-				allOrders.push(dataOrder);
+				if (!order || !mongoose.Types.ObjectId.isValid(order)) continue;
+				const dataOrder = await Order.findOne({ _id: order, state: true });
+				if (dataOrder) {
+					allOrders.push(dataOrder);
+				}
 			}
 
 			return res.status(200).json({
