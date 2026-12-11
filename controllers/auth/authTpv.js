@@ -5,7 +5,14 @@ const { logger } = require('../../helpers/logger');
 
 const loginTpv = async (req, res) => {
 	const cookies = req.cookies;
-	const roles = ['ADMIN_ROLE', 'CASHIER_ROLE', 'SELLER_ROLE'];
+	const roles = [
+		'SUPER_ADMIN_ROLE',
+		process.env.SUPER_ADMIN_ROLE,
+		'ADMIN_ROLE',
+		process.env.ADMIN_ROLE,
+		'CASHIER_ROLE',
+		'SELLER_ROLE',
+	].filter(Boolean);
 	try {
 		const { email, password, clientId } = req.body;
 		if (!email || !password) {
@@ -17,32 +24,61 @@ const loginTpv = async (req, res) => {
 			return res.status(400).json({ msg: 'Email o password no son correctos' });
 		}
 
-		const foundClientId = await SuperUser.findOne({ clientId });
+		let foundUser;
+		if (clientId) {
+			const foundClientId = await SuperUser.findOne({ clientId });
 
-		if (!foundClientId) {
-			logger.error({
-				ip: req.clientIp,
+			if (!foundClientId) {
+				logger.error({
+					ip: req.clientIp,
+					email,
+					msg: `El Id: ${clientId} de cliente no encontrado`,
+				});
+				return res.status(400).json({
+					ok: false,
+					status: 401,
+					msg: `Id de cliente ${clientId} no encontrado`,
+				});
+			}
+
+			// Verificar si el email existe
+			foundUser = await User.findOne({
 				email,
-				msg: `El Id: ${clientId} de cliente no encontrado`,
-			});
-			return res.status(400).json({
-				ok: false,
-				status: 401,
-				msg: `Id de cliente ${clientId} no encontrado`,
-			});
+				superUser: foundClientId._id,
+			})
+				.populate('superUser')
+				.exec();
+		} else {
+			// Si no viene clientId, verificar si es usuario Super Administrador
+			const candidateUser = await User.findOne({
+				email,
+				state: true,
+			})
+				.populate('superUser')
+				.populate('role')
+				.exec();
+
+			const candidateRole = candidateUser?.role?.role;
+			if (
+				candidateUser &&
+				(candidateRole === 'SUPER_ADMIN_ROLE' ||
+					candidateRole === process.env.SUPER_ADMIN_ROLE)
+			) {
+				foundUser = candidateUser;
+			} else {
+				return res.status(400).json({
+					ok: false,
+					status: 401,
+					msg: 'El Id de cliente es obligatorio',
+				});
+			}
 		}
 
-		// Verificar si el email existe
 		let role;
-		const foundUser = await User.findOne({
-			email,
-			superUser: foundClientId._id,
-		})
-			.populate('superUser')
-			.exec();
-
 		if (foundUser) {
-			role = await Role.findById(foundUser.role);
+			role = foundUser.role?.role
+				? foundUser.role
+				: await Role.findById(foundUser.role);
 		} else {
 			logger.error({
 				ip: req.clientIp,
@@ -69,7 +105,7 @@ const loginTpv = async (req, res) => {
 			});
 		}
 		// Si su rol es correcto
-		if (!roles.includes(role.role)) {
+		if (!role || !roles.includes(role.role)) {
 			logger.error({
 				ip: req.clientIp,
 				email,
@@ -212,24 +248,21 @@ const refreshTpv = async (req, res) => {
 
 		// Se detecta reutilización de RT
 		if (!foundUser) {
-			jwt.verify(refreshToken, process.env.JWT_SECRET, async (err, decoded) => {
-				if (err) {
-					logger.error({
-						ip: req.clientIp,
-						msg: err,
+			try {
+				const decoded = jwt.verify(refreshToken, process.env.JWT_REFRESH);
+				const hackedUserId = decoded?.UserInfo?.id || decoded?.id;
+				if (hackedUserId) {
+					await User.findByIdAndUpdate(hackedUserId, {
+						$set: { refreshToken: [] },
 					});
-					return res.status(403).json({
-						ok: false,
-						status: 403,
-						msg: err,
-						refreshToken,
-					}); // Forbidden
 				}
-				// Delete refresh tokens of hacked user
-				const hackedUser = await User.findOne({ _id: decoded.id }).exec();
-				hackedUser.refreshToken = [];
-				await hackedUser.save();
-			});
+			} catch (err) {
+				logger.error({
+					ip: req.clientIp,
+					msg: err?.message || err,
+				});
+			}
+
 			logger.error({
 				ip: req.clientIp,
 				msg: 'Usuario no encontrado',
@@ -246,85 +279,105 @@ const refreshTpv = async (req, res) => {
 		);
 
 		// evaluate jwt
-		jwt.verify(refreshToken, process.env.JWT_REFRESH, async (err, decoded) => {
-			if (err) {
-				// expired refresh token
-				foundUser.refreshToken = [...newRefreshTokenArray];
-				await foundUser.save();
-			}
-			if (err || foundUser._id.toString() !== decoded.UserInfo.id) {
-				logger.error({
-					ip: req.clientIp,
-					msg: 'Error de token',
-					err,
-				});
-				return res.status(403).json({
-					ok: false,
-					status: 403,
-					msg: 'Error de token',
-					err,
-				}); // Forbidden);
-			}
-
-			// Refresh token was still valid
-			// const roles = Object.values(foundUser.roles);
-			const role = await Role.findById(foundUser.role);
-
-			const accessToken = jwt.sign(
-				{
-					UserInfo: {
-						id: foundUser._id,
-						role: role.role,
-						superUser: foundUser.superUser._id,
-						version: foundUser.superUser.version,
-						superUserData: foundUser.superUser.superUserData,
-					},
-				},
-				process.env.JWT_SECRET,
-				{ expiresIn: '1d' }
-			);
-
-			const newRefreshToken = jwt.sign(
-				{
-					UserInfo: {
-						id: foundUser._id,
-						role: role.role,
-						superUser: foundUser.superUser._id,
-						version: foundUser.superUser.version,
-						superUserData: foundUser.superUser.superUserData,
-					},
-				},
-				process.env.JWT_REFRESH,
-				{ expiresIn: '1d' }
-			);
-			// Saving refreshToken with current user
-			foundUser.refreshToken = [...newRefreshTokenArray, newRefreshToken];
-			await foundUser.save();
-
-			const client = await Client.findOne({ user: foundUser?._id }).populate(
-				'clientType',
-				['clientType']
-			);
-
-			// Creates Secure Cookie with refresh token
-			res.cookie('jwt_tpv', newRefreshToken, {
-				httpOnly: true,
-				secure: true,
-				sameSite: 'None',
-				maxAge: 24 * 60 * 60 * 1000,
+		let decoded;
+		try {
+			decoded = jwt.verify(refreshToken, process.env.JWT_REFRESH);
+		} catch (err) {
+			// expired or invalid refresh token
+			await User.findByIdAndUpdate(foundUser._id, {
+				$set: { refreshToken: newRefreshTokenArray },
 			});
-
-			return res.status(200).json({
-				accessToken,
-				id: foundUser._id,
-				superUser: foundUser.superUser._id,
-				version: foundUser.superUser.version,
-				clientType: client?.clientType?.clientType,
-				superUserData: foundUser.superUser.superUserData,
+			logger.error({
+				ip: req.clientIp,
+				msg: 'Error de token',
+				err,
 			});
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: 'Error de token',
+				err,
+			}); // Forbidden
+		}
+
+		if (foundUser._id.toString() !== decoded?.UserInfo?.id) {
+			logger.error({
+				ip: req.clientIp,
+				msg: 'Error de token',
+			});
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: 'Error de token',
+			}); // Forbidden
+		}
+
+		// Refresh token was still valid
+		const role = await Role.findById(foundUser.role);
+		if (!role) {
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: 'Rol de usuario no encontrado',
+			});
+		}
+
+		const accessToken = jwt.sign(
+			{
+				UserInfo: {
+					id: foundUser._id,
+					role: role.role,
+					superUser: foundUser.superUser._id,
+					version: foundUser.superUser.version,
+					superUserData: foundUser.superUser.superUserData,
+				},
+			},
+			process.env.JWT_SECRET,
+			{ expiresIn: '1d' }
+		);
+
+		const newRefreshToken = jwt.sign(
+			{
+				UserInfo: {
+					id: foundUser._id,
+					role: role.role,
+					superUser: foundUser.superUser._id,
+					version: foundUser.superUser.version,
+					superUserData: foundUser.superUser.superUserData,
+				},
+			},
+			process.env.JWT_REFRESH,
+			{ expiresIn: '1d' }
+		);
+		// Saving refreshToken with current user
+		await User.findByIdAndUpdate(foundUser._id, {
+			$set: { refreshToken: [...newRefreshTokenArray, newRefreshToken] },
+		});
+
+		const client = await Client.findOne({ user: foundUser?._id }).populate(
+			'clientType',
+			['clientType']
+		);
+
+		// Creates Secure Cookie with refresh token
+		res.cookie('jwt_tpv', newRefreshToken, {
+			httpOnly: true,
+			secure: true,
+			sameSite: 'None',
+			maxAge: 24 * 60 * 60 * 1000,
+		});
+
+		return res.status(200).json({
+			accessToken,
+			id: foundUser._id,
+			superUser: foundUser.superUser._id,
+			version: foundUser.superUser.version,
+			clientType: client?.clientType?.clientType,
+			superUserData: foundUser.superUser.superUserData,
 		});
 	} catch (error) {
 		logger.error(error);
+		if (res.headersSent) return;
 		return res.status(500).json({
 			ok: false,
 			status: 500,
