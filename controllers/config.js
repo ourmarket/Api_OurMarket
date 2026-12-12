@@ -148,6 +148,63 @@ const putConfig = async (req, res = response) => {
 		});
 	}
 };
+
+const updateDiscountLimit = async (req, res = response) => {
+	try {
+		const { maxDiscountPercent } = req.body;
+		const numericLimit = Number(maxDiscountPercent);
+
+		if (
+			!Number.isFinite(numericLimit) ||
+			numericLimit < 0 ||
+			numericLimit > 100
+		) {
+			return res.status(400).json({
+				ok: false,
+				status: 400,
+				msg: 'El tope máximo de descuento debe ser un número entre 0 y 100',
+			});
+		}
+
+		const jwt =
+			req.header('x-token') ||
+			req.cookies.jwt_dashboard ||
+			req.cookies.jwt_tpv ||
+			req.cookies.jwt_deliveryApp;
+		const tokenData = jwt ? getTokenData(jwt) : null;
+		const superUser = req.superUser || tokenData?.UserInfo?.superUser;
+
+		if (!superUser) {
+			return res.status(401).json({
+				ok: false,
+				status: 401,
+				msg: 'No hay un token válido en la petición',
+			});
+		}
+
+		const editConfig = await Config.findOneAndUpdate(
+			{ superUser, state: true },
+			{
+				$set: { maxDiscountPercent: Math.round(numericLimit * 100) / 100 },
+				$setOnInsert: { superUser, state: true },
+			},
+			{ new: true, upsert: true, setDefaultsOnInsert: true }
+		);
+
+		return res.status(200).json({
+			ok: true,
+			status: 200,
+			config: editConfig,
+		});
+	} catch (error) {
+		logger.error(error);
+		return res.status(500).json({
+			ok: false,
+			status: 500,
+			msg: error.message,
+		});
+	}
+};
 const setConfigActiveClient = async (req, res = response) => {
 	try {
 		const jwt =
@@ -222,5 +279,6 @@ module.exports = {
 	getConfig,
 	postConfig,
 	putConfig,
+	updateDiscountLimit,
 	setConfigActiveClient,
 };

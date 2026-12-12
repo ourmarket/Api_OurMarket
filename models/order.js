@@ -25,6 +25,9 @@ const OrderSchema = new Schema(
 				totalQuantity: { type: Number, required: true },
 				totalPrice: { type: Number, required: true },
 				unitPrice: { type: Number, required: true },
+				originalUnitPrice: { type: Number },
+				discountPercent: { type: Number, default: 0 },
+				discountAmount: { type: Number, default: 0 },
 				unitCost: { type: Number },
 				stockId: { type: String, default: null },
 				stockData: [
@@ -77,6 +80,8 @@ const OrderSchema = new Schema(
 		paid: { type: Boolean, default: false },
 		badDebt: { type: Boolean, default: false },
 		discount: { type: Number, default: 0 },
+		orderDiscountPercent: { type: Number, default: 0 },
+		orderDiscountAmount: { type: Number, default: 0 },
 		pointsUsed: { type: Number, default: 0 },
 		pointsDiscount: { type: Number, default: 0 },
 

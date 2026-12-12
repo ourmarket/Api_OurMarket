@@ -30,6 +30,10 @@ const ConfigSchema = Schema(
 			type: [String],
 			default: [],
 		},
+		maxDiscountPercent: {
+			type: Number,
+			default: 10, // Tope máximo de descuento editable en TPV (%)
+		},
 
 		state: {
 			type: Boolean,

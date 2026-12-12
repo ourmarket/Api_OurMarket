@@ -351,7 +351,10 @@ const postOrder = async (req, res = response) => {
 		}
 
 		// Ajustar totales
-		const finalTotal = body.total ? body.total - pointsDiscount : undefined;
+		const finalTotal =
+			body.total !== undefined
+				? Math.max(0, body.total - pointsDiscount)
+				: undefined;
 
 		// 3. Guardar la orden en DB
 		const shippingAddress = {
@@ -405,7 +408,8 @@ const postOrder = async (req, res = response) => {
 		if (paid && safeClient) {
 			// 1. Acumular puntos para el comprador
 			const earnRate = config?.pointsPerPesoSpent !== undefined ? config.pointsPerPesoSpent : 1;
-			const pointsEarned = Math.trunc((subTotal || 0) * earnRate);
+			const netSubTotal = Math.max(0, (subTotal || 0) - (body.orderDiscountAmount || 0) - pointsDiscount);
+			const pointsEarned = Math.trunc(netSubTotal * earnRate);
 
 			if (pointsEarned > 0) {
 				const daysToExpire = config?.pointsExpirationDays || 90;
@@ -623,7 +627,12 @@ const putOrder = async (req, res = response) => {
 		// 2. Acumulación de puntos por compra pagada
 		if (data.paid && data.client && !oldOrder.paid) {
 			const earnRate = config?.pointsPerPesoSpent !== undefined ? config.pointsPerPesoSpent : 1;
-			const currentSubTotal = (data.subTotal !== undefined ? data.subTotal : oldOrder.subTotal) - (data.pointsDiscount || oldOrder.pointsDiscount || 0);
+			const currentSubTotal = Math.max(
+				0,
+				(data.subTotal !== undefined ? data.subTotal : oldOrder.subTotal) -
+					(data.orderDiscountAmount ?? oldOrder.orderDiscountAmount ?? 0) -
+					(data.pointsDiscount || oldOrder.pointsDiscount || 0)
+			);
 			const pointsEarned = Math.trunc((currentSubTotal || 0) * earnRate);
 
 			if (pointsEarned > 0) {
