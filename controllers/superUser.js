@@ -1,4 +1,5 @@
 const { response } = require('express');
+const { ObjectId } = require('mongoose').Types;
 const {
 	SuperUser,
 	User,
@@ -7,6 +8,79 @@ const {
 } = require('../models');
 const bcryptjs = require('bcryptjs');
 const { logger } = require('../helpers/logger');
+const { getSuperUserFromRequest } = require('../helpers/getSuperUserFromRequest');
+const { isSuperAdminRoleCode, isCeoOrAbove } = require('../helpers/roleHierarchy');
+
+const LINKED_TENANT_SELECT =
+	'_id clientId version superUserData.businessName superUserData.city superUserData.province state';
+
+/**
+ * Devuelve el conjunto de IDs de tenants permitidos para el actor:
+ * - SUPER_ADMIN_ROLE: null (sin restricción, acceso global)
+ * - CEO_ROLE: array con [ownSuperUserId, ...linkedTenants]
+ * - Otros: array vacío (sin acceso al módulo de tenants)
+ */
+const getAllowedTenantIdsForActor = async (req) => {
+	const { ownSuperUserId, role } = await getSuperUserFromRequest(req, {
+		allowTenantOverride: false,
+	});
+	if (isSuperAdminRoleCode(role)) {
+		return { isSuperAdmin: true, allowedIds: null, ownSuperUserId, role };
+	}
+	if (!isCeoOrAbove(role) || !ownSuperUserId) {
+		return { isSuperAdmin: false, allowedIds: [], ownSuperUserId, role };
+	}
+	const ownTenant = await SuperUser.findById(ownSuperUserId).select('linkedTenants').lean();
+	const allowedSet = new Set([String(ownSuperUserId)]);
+	for (const lt of ownTenant?.linkedTenants || []) {
+		allowedSet.add(String(lt));
+	}
+	return {
+		isSuperAdmin: false,
+		allowedIds: Array.from(allowedSet),
+		ownSuperUserId: String(ownSuperUserId),
+		role,
+	};
+};
+
+const syncTenantLinksHelper = async (tenantId, newLinkedIds = [], reciprocal = true) => {
+	const cleanId = String(tenantId);
+	const uniqueNewIds = [
+		...new Set(
+			(Array.isArray(newLinkedIds) ? newLinkedIds : [])
+				.map((id) => String(id))
+				.filter((id) => ObjectId.isValid(id) && id !== cleanId)
+		),
+	];
+
+	const targetTenant = await SuperUser.findById(cleanId);
+	if (!targetTenant) return null;
+
+	const oldIds = (targetTenant.linkedTenants || []).map((id) => String(id));
+	targetTenant.linkedTenants = uniqueNewIds.map((id) => new ObjectId(id));
+	await targetTenant.save();
+
+	if (reciprocal) {
+		const addedIds = uniqueNewIds.filter((id) => !oldIds.includes(id));
+		const removedIds = oldIds.filter((id) => !uniqueNewIds.includes(id));
+
+		if (addedIds.length > 0) {
+			await SuperUser.updateMany(
+				{ _id: { $in: addedIds.map((id) => new ObjectId(id)) } },
+				{ $addToSet: { linkedTenants: new ObjectId(cleanId) } }
+			);
+		}
+
+		if (removedIds.length > 0) {
+			await SuperUser.updateMany(
+				{ _id: { $in: removedIds.map((id) => new ObjectId(id)) } },
+				{ $pull: { linkedTenants: new ObjectId(cleanId) } }
+			);
+		}
+	}
+
+	return SuperUser.findById(cleanId).populate('linkedTenants', LINKED_TENANT_SELECT);
+};
 
 /**
  * Obtener todos los tenants (superUsers)
@@ -15,7 +89,12 @@ const { logger } = require('../helpers/logger');
 const getSuperUsers = async (req, res = response) => {
 	try {
 		const { limit = 1000, from = 0, state, search } = req.query;
+		const { isSuperAdmin, allowedIds } = await getAllowedTenantIdsForActor(req);
 		const query = {};
+
+		if (!isSuperAdmin) {
+			query._id = { $in: allowedIds.map((id) => new ObjectId(id)) };
+		}
 
 		if (state !== undefined && state !== '' && state !== 'all') {
 			query.state = state === 'true' || state === true;
@@ -36,6 +115,7 @@ const getSuperUsers = async (req, res = response) => {
 		const [total, superUsers] = await Promise.all([
 			SuperUser.countDocuments(query),
 			SuperUser.find(query)
+				.populate('linkedTenants', LINKED_TENANT_SELECT)
 				.sort({ createdAt: -1 })
 				.skip(Number(from))
 				.limit(Number(limit)),
@@ -71,6 +151,7 @@ const getSuperUsers = async (req, res = response) => {
 				const suObj = su.toJSON();
 				return {
 					...suObj,
+					state: su.state,
 					adminUser: primaryAdmin || null,
 					adminUsers: admins,
 				};
@@ -103,7 +184,19 @@ const getSuperUsers = async (req, res = response) => {
 const getSuperUser = async (req, res = response) => {
 	try {
 		const { id } = req.params;
-		const superUser = await SuperUser.findById(id);
+		const { isSuperAdmin, allowedIds } = await getAllowedTenantIdsForActor(req);
+		if (!isSuperAdmin && !allowedIds.includes(String(id))) {
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: 'No tiene permisos para acceder a este tenant',
+			});
+		}
+
+		const superUser = await SuperUser.findById(id).populate(
+			'linkedTenants',
+			LINKED_TENANT_SELECT
+		);
 
 		if (!superUser) {
 			return res.status(404).json({
@@ -142,15 +235,20 @@ const getSuperUser = async (req, res = response) => {
 				) || admins[0];
 		}
 
+		const superUserWithState = {
+			...superUser.toJSON(),
+			state: superUser.state,
+		};
+
 		return res.status(200).json({
 			ok: true,
 			status: 200,
-			superUser,
+			superUser: superUserWithState,
 			adminUser: primaryAdmin || null,
 			adminUsers: admins,
 			config,
 			data: {
-				superUser,
+				superUser: superUserWithState,
 				adminUser: primaryAdmin || null,
 				adminUsers: admins,
 				config,
@@ -304,7 +402,24 @@ const postSuperUser = async (req, res = response) => {
 const putSuperUser = async (req, res = response) => {
 	try {
 		const { id } = req.params;
-		const { clientId, version, superUserData, state, userAdmin } = req.body;
+		const { isSuperAdmin, allowedIds } = await getAllowedTenantIdsForActor(req);
+		if (!isSuperAdmin && !allowedIds.includes(String(id))) {
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: 'No tiene permisos para editar este tenant',
+			});
+		}
+
+		const {
+			clientId,
+			version,
+			superUserData,
+			state,
+			userAdmin,
+			linkedTenants,
+			reciprocalLinks = true,
+		} = req.body;
 
 		const currentSuperUser = await SuperUser.findById(id);
 		if (!currentSuperUser) {
@@ -335,7 +450,7 @@ const putSuperUser = async (req, res = response) => {
 			currentSuperUser.version = version;
 		}
 
-		if (state !== undefined) {
+		if (state !== undefined && isSuperAdmin) {
 			currentSuperUser.state = Boolean(state);
 		}
 
@@ -347,6 +462,13 @@ const putSuperUser = async (req, res = response) => {
 		}
 
 		await currentSuperUser.save();
+
+		if (Array.isArray(linkedTenants)) {
+			const safeLinked = isSuperAdmin
+				? linkedTenants
+				: linkedTenants.filter((ltId) => allowedIds.includes(String(ltId)));
+			await syncTenantLinksHelper(id, safeLinked, Boolean(reciprocalLinks));
+		}
 
 		// Si se enviaron datos para actualizar el usuario administrador del tenant
 		if (userAdmin) {
@@ -435,10 +557,241 @@ const deleteSuperUser = async (req, res = response) => {
 	}
 };
 
+/**
+ * Obtener el tenant actual del usuario autenticado y todos sus negocios vinculados
+ * GET /api/superUser/linked/me (disponible para cualquier usuario autenticado del dashboard)
+ */
+const getMyLinkedTenants = async (req, res = response) => {
+	try {
+		const { ownSuperUserId, role } = await getSuperUserFromRequest(req, {
+			allowTenantOverride: false,
+		});
+
+		if (!ownSuperUserId) {
+			return res.status(401).json({
+				ok: false,
+				status: 401,
+				msg: 'SuperUser no autenticado',
+			});
+		}
+
+		const ownTenant = await SuperUser.findById(ownSuperUserId)
+			.populate('linkedTenants', LINKED_TENANT_SELECT)
+			.lean();
+
+		if (!ownTenant) {
+			return res.status(404).json({
+				ok: false,
+				status: 404,
+				msg: 'Tenant actual no encontrado',
+			});
+		}
+
+		const formatTenant = (t, isOwn = false) => ({
+			_id: String(t._id),
+			clientId: t.clientId || '',
+			version: t.version || 'dr',
+			businessName: t.superUserData?.businessName || t.clientId || 'Sin nombre',
+			city: t.superUserData?.city || '',
+			province: t.superUserData?.province || '',
+			state: t.state !== false,
+			isOwn,
+		});
+
+		const currentTenant = formatTenant(ownTenant, true);
+		const canSeeLinkedTenants = isCeoOrAbove(role);
+		const seenIds = new Set([currentTenant._id]);
+		const linkedTenants = [];
+
+		if (canSeeLinkedTenants) {
+			for (const lt of ownTenant.linkedTenants || []) {
+				if (!lt || !lt._id) continue;
+				const idStr = String(lt._id);
+				if (seenIds.has(idStr)) continue;
+				if (lt.state === false) continue;
+				seenIds.add(idStr);
+				linkedTenants.push(formatTenant(lt, false));
+			}
+		}
+
+		const tenants = [currentTenant, ...linkedTenants];
+
+		return res.status(200).json({
+			ok: true,
+			status: 200,
+			data: {
+				currentTenant,
+				linkedTenants,
+				tenants,
+			},
+		});
+	} catch (error) {
+		logger.error(error);
+		return res.status(500).json({
+			ok: false,
+			status: 500,
+			msg: error.message,
+		});
+	}
+};
+
+/**
+ * Vincular un grupo de tenants entre sí (ej. tenant 1, 3 y 5)
+ * PUT /api/superUser/link-group
+ * Body: { tenantIds: [id1, id2, id3] }
+ */
+const linkTenantsGroup = async (req, res = response) => {
+	try {
+		const { tenantIds = [] } = req.body;
+		const { isSuperAdmin, allowedIds } = await getAllowedTenantIdsForActor(req);
+
+		const uniqueIds = [
+			...new Set(
+				(Array.isArray(tenantIds) ? tenantIds : [])
+					.map((id) => String(id))
+					.filter((id) => ObjectId.isValid(id))
+			),
+		];
+
+		if (uniqueIds.length < 2) {
+			return res.status(400).json({
+				ok: false,
+				status: 400,
+				msg: 'Debe seleccionar al menos 2 tenants para vincular',
+			});
+		}
+
+		if (!isSuperAdmin) {
+			const unauthorized = uniqueIds.filter((id) => !allowedIds.includes(id));
+			if (unauthorized.length > 0) {
+				return res.status(403).json({
+					ok: false,
+					status: 403,
+					msg: 'Como CEO solo puede gestionar vínculos entre sus negocios asociados',
+				});
+			}
+		}
+
+		const existingTenants = await SuperUser.find({
+			_id: { $in: uniqueIds.map((id) => new ObjectId(id)) },
+		}).select('_id');
+
+		if (existingTenants.length < 2) {
+			return res.status(404).json({
+				ok: false,
+				status: 404,
+				msg: 'Algunos tenants seleccionados no existen',
+			});
+		}
+
+		const validIds = existingTenants.map((t) => String(t._id));
+
+		await Promise.all(
+			validIds.map((id) => {
+				const others = validIds
+					.filter((otherId) => otherId !== id)
+					.map((otherId) => new ObjectId(otherId));
+				return SuperUser.updateOne(
+					{ _id: new ObjectId(id) },
+					{ $addToSet: { linkedTenants: { $each: others } } }
+				);
+			})
+		);
+
+		return res.status(200).json({
+			ok: true,
+			status: 200,
+			msg: `Se vincularon ${validIds.length} negocios correctamente entre sí`,
+			data: {
+				linkedCount: validIds.length,
+				tenantIds: validIds,
+			},
+		});
+	} catch (error) {
+		logger.error(error);
+		return res.status(500).json({
+			ok: false,
+			status: 500,
+			msg: error.message,
+		});
+	}
+};
+
+/**
+ * Actualizar los negocios vinculados de un tenant específico
+ * PUT /api/superUser/:id/links
+ * Body: { linkedTenants: [id2, id3], reciprocal: true }
+ */
+const updateTenantLinks = async (req, res = response) => {
+	try {
+		const { id } = req.params;
+		const { linkedTenants = [], reciprocal = true } = req.body;
+		const { isSuperAdmin, allowedIds } = await getAllowedTenantIdsForActor(req);
+
+		if (!ObjectId.isValid(id)) {
+			return res.status(400).json({
+				ok: false,
+				status: 400,
+				msg: 'ID de tenant inválido',
+			});
+		}
+
+		if (!isSuperAdmin) {
+			if (!allowedIds.includes(String(id))) {
+				return res.status(403).json({
+					ok: false,
+					status: 403,
+					msg: 'No tiene permisos para modificar los vínculos de este negocio',
+				});
+			}
+			const unauthorizedTargets = (Array.isArray(linkedTenants) ? linkedTenants : []).filter(
+				(ltId) => !allowedIds.includes(String(ltId))
+			);
+			if (unauthorizedTargets.length > 0) {
+				return res.status(403).json({
+					ok: false,
+					status: 403,
+					msg: 'Como CEO solo puede vincular negocios que pertenecen a su grupo asociado',
+				});
+			}
+		}
+
+		const updated = await syncTenantLinksHelper(id, linkedTenants, Boolean(reciprocal));
+
+		if (!updated) {
+			return res.status(404).json({
+				ok: false,
+				status: 404,
+				msg: 'Tenant no encontrado',
+			});
+		}
+
+		return res.status(200).json({
+			ok: true,
+			status: 200,
+			msg: 'Vínculos actualizados correctamente',
+			superUser: updated,
+			data: {
+				superUser: updated,
+			},
+		});
+	} catch (error) {
+		logger.error(error);
+		return res.status(500).json({
+			ok: false,
+			status: 500,
+			msg: error.message,
+		});
+	}
+};
+
 module.exports = {
 	postSuperUser,
 	getSuperUsers,
 	getSuperUser,
 	putSuperUser,
 	deleteSuperUser,
+	getMyLinkedTenants,
+	linkTenantsGroup,
+	updateTenantLinks,
 };

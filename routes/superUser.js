@@ -5,32 +5,42 @@ const {
 	postSuperUser,
 	putSuperUser,
 	deleteSuperUser,
+	getMyLinkedTenants,
+	linkTenantsGroup,
+	updateTenantLinks,
 } = require('../controllers/superUser');
-const { validarJWT, isSuperAdminRole } = require('../middlewares');
+const {
+	validarJWT,
+	isCeoOrSuperAdminRole,
+	isSuperAdminRole,
+} = require('../middlewares');
 
 const router = Router();
 
 /**
  * {{url}}/api/superUser
- * Todas las rutas de gestión de Tenants (SuperUsers)
- * son privadas y exclusivas para usuarios con rol SUPER_ADMIN_ROLE.
  */
 router.use(validarJWT);
-router.use(isSuperAdminRole);
 
-// Obtener todos los tenants
-router.get('/', getSuperUsers);
+// Ruta disponible para cualquier usuario autenticado del dashboard:
+// - SUPER_ADMIN_ROLE y CEO_ROLE: reciben su tenant actual y negocios vinculados
+// - ADMIN_ROLE y roles inferiores: reciben únicamente su tenant local
+router.get('/linked/me', getMyLinkedTenants);
 
-// Obtener un tenant por id
-router.get('/:id', getSuperUser);
+/**
+ * Rutas accesibles para SUPER_ADMIN_ROLE (todos los tenants)
+ * y CEO_ROLE (únicamente su tenant y sus negocios asociados)
+ */
+router.get('/', isCeoOrSuperAdminRole, getSuperUsers);
+router.put('/link-group', isCeoOrSuperAdminRole, linkTenantsGroup);
+router.get('/:id', isCeoOrSuperAdminRole, getSuperUser);
+router.put('/:id/links', isCeoOrSuperAdminRole, updateTenantLinks);
+router.put('/:id', isCeoOrSuperAdminRole, putSuperUser);
 
-// Crear nuevo tenant con su admin inicial y config
-router.post('/', postSuperUser);
-
-// Actualizar datos del tenant
-router.put('/:id', putSuperUser);
-
-// Cambiar estado (activar / desactivar)
-router.delete('/:id', deleteSuperUser);
+/**
+ * Rutas exclusivas de SUPER_ADMIN_ROLE (alta y baja global de tenants en plataforma)
+ */
+router.post('/', isSuperAdminRole, postSuperUser);
+router.delete('/:id', isSuperAdminRole, deleteSuperUser);
 
 module.exports = router;

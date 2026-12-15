@@ -5,6 +5,7 @@ const { Order, Product } = require('../models');
 const { Client } = require('../models');
 const { ObjectId } = require('mongodb');
 const { getTokenData } = require('../helpers');
+const { getSuperUserFromRequest } = require('../helpers/getSuperUserFromRequest');
 const { logger } = require('../helpers/logger');
 
 // ordenes, total, por mes, por dia
@@ -13,18 +14,20 @@ const { logger } = require('../helpers/logger');
 const reportTotalOrdersByMonth = async (req, res = response) => {
 	try {
 		const { client = '' } = req.query;
-		const jwt =
-			req.cookies.jwt_dashboard ||
-			req.cookies.jwt_tpv ||
-			req.cookies.jwt_deliveryApp;
-		const tokenData = getTokenData(jwt);
+		const { superUserObjectId, forbidden } = await getSuperUserFromRequest(req);
+		if (forbidden) {
+			return res.status(403).json({ ok: false, status: 403, msg: 'No tiene permiso para acceder a este negocio' });
+		}
+		if (!superUserObjectId) {
+			return res.status(401).json({ ok: false, status: 401, msg: 'SuperUser no autenticado' });
+		}
 
 		if (!client) {
 			const report = await Order.aggregate([
 				{
 					$match: {
 						state: true,
-						superUser: new ObjectId(tokenData.UserInfo.superUser),
+						superUser: superUserObjectId,
 						deliveryDate: {
 							$gt: new Date('Tue, 21 Mar 2023 03:00:00 GMT'),
 						},
@@ -113,7 +116,7 @@ const reportTotalOrdersByMonth = async (req, res = response) => {
 					$match: {
 						state: true,
 						client: new ObjectId(client),
-						superUser: new ObjectId(tokenData.UserInfo.superUser),
+						superUser: superUserObjectId,
 						deliveryDate: {
 							$gt: new Date('Tue, 21 Mar 2023 03:00:00 GMT'),
 						},
@@ -314,17 +317,19 @@ const reportTotalOrdersByDay = async (req, res = response) => {
 };
 const reportTotalOrders = async (req, res = response) => {
 	try {
-		const jwt =
-			req.cookies.jwt_dashboard ||
-			req.cookies.jwt_tpv ||
-			req.cookies.jwt_deliveryApp;
-		const tokenData = getTokenData(jwt);
+		const { superUserObjectId, forbidden } = await getSuperUserFromRequest(req);
+		if (forbidden) {
+			return res.status(403).json({ ok: false, status: 403, msg: 'No tiene permiso para acceder a este negocio' });
+		}
+		if (!superUserObjectId) {
+			return res.status(401).json({ ok: false, status: 401, msg: 'SuperUser no autenticado' });
+		}
 
 		const report = await Order.aggregate([
 			{
 				$match: {
 					state: true,
-					superUser: new ObjectId(tokenData.UserInfo.superUser),
+					superUser: superUserObjectId,
 				},
 			},
 			{
@@ -386,17 +391,19 @@ const reportTotalOrders = async (req, res = response) => {
 // Limitado desde el 21/03/2023
 const reportTotalOrders21_03 = async (req, res = response) => {
 	try {
-		const jwt =
-			req.cookies.jwt_dashboard ||
-			req.cookies.jwt_tpv ||
-			req.cookies.jwt_deliveryApp;
-		const tokenData = getTokenData(jwt);
+		const { superUserObjectId, forbidden } = await getSuperUserFromRequest(req);
+		if (forbidden) {
+			return res.status(403).json({ ok: false, status: 403, msg: 'No tiene permiso para acceder a este negocio' });
+		}
+		if (!superUserObjectId) {
+			return res.status(401).json({ ok: false, status: 401, msg: 'SuperUser no autenticado' });
+		}
 
 		const report = await Order.aggregate([
 			{
 				$match: {
 					state: true,
-					superUser: new ObjectId(tokenData.UserInfo.superUser),
+					superUser: superUserObjectId,
 					deliveryDate: {
 						$gt: new Date('Tue, 21 Mar 2023 03:00:00 GMT'),
 					},
@@ -485,17 +492,19 @@ const reportTotalOrders21_03 = async (req, res = response) => {
 // productos, total, por mes, por dia >>>>>>>>>>>>>>>>>>>>>> MEJORAR agregando limite de respuesta
 const reportTotalOrdersProducts = async (req, res = response) => {
 	try {
-		const jwt =
-			req.cookies.jwt_dashboard ||
-			req.cookies.jwt_tpv ||
-			req.cookies.jwt_deliveryApp;
-		const tokenData = getTokenData(jwt);
+		const { superUserObjectId, forbidden } = await getSuperUserFromRequest(req);
+		if (forbidden) {
+			return res.status(403).json({ ok: false, status: 403, msg: 'No tiene permiso para acceder a este negocio' });
+		}
+		if (!superUserObjectId) {
+			return res.status(401).json({ ok: false, status: 401, msg: 'SuperUser no autenticado' });
+		}
 
 		const report = await Order.aggregate([
 			{
 				$match: {
 					state: true,
-					superUser: new ObjectId(tokenData.UserInfo.superUser),
+					superUser: superUserObjectId,
 				},
 			},
 			{
@@ -1688,17 +1697,19 @@ const reportPaymentByRangeDay = async (req, res = response) => {
 const reportTotalSellByRangeDay = async (req, res = response) => {
 	try {
 		const { from, to } = req.body;
-		const jwt =
-			req.cookies.jwt_dashboard ||
-			req.cookies.jwt_tpv ||
-			req.cookies.jwt_deliveryApp;
-		const tokenData = getTokenData(jwt);
+		const { superUserObjectId, forbidden } = await getSuperUserFromRequest(req);
+		if (forbidden) {
+			return res.status(403).json({ ok: false, status: 403, msg: 'No tiene permiso para acceder a este negocio' });
+		}
+		if (!superUserObjectId) {
+			return res.status(401).json({ ok: false, status: 401, msg: 'SuperUser no autenticado' });
+		}
 
 		const report = await Order.aggregate([
 			{
 				$match: {
 					state: true,
-					superUser: new ObjectId(tokenData.UserInfo.superUser),
+					superUser: superUserObjectId,
 					deliveryDate: {
 						$gt: new Date(from),
 						$lt: new Date(to),
@@ -1778,7 +1789,7 @@ const reportTotalSellByRangeDay = async (req, res = response) => {
 			{
 				$match: {
 					state: true,
-					superUser: new ObjectId(tokenData.UserInfo.superUser),
+					superUser: superUserObjectId,
 					deliveryDate: {
 						$gt: new Date(from),
 						$lt: new Date(to),
@@ -1958,11 +1969,13 @@ const reportTotalStock = async (req, res = response) => {
 // clients
 const reportTotalClientDebt = async (req, res = response) => {
 	try {
-		const jwt =
-			req.cookies.jwt_dashboard ||
-			req.cookies.jwt_tpv ||
-			req.cookies.jwt_deliveryApp;
-		const tokenData = getTokenData(jwt);
+		const { superUserObjectId, forbidden } = await getSuperUserFromRequest(req);
+		if (forbidden) {
+			return res.status(403).json({ ok: false, status: 403, msg: 'No tiene permiso para acceder a este negocio' });
+		}
+		if (!superUserObjectId) {
+			return res.status(401).json({ ok: false, status: 401, msg: 'SuperUser no autenticado' });
+		}
 
 		const report = await Order.aggregate([
 			{
@@ -1971,7 +1984,7 @@ const reportTotalClientDebt = async (req, res = response) => {
 					paid: false,
 					status: 'Entregado',
 					badDebt: { $ne: true },
-					superUser: new ObjectId(tokenData.UserInfo.superUser),
+					superUser: superUserObjectId,
 				},
 			},
 			{

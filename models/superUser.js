@@ -16,6 +16,12 @@ const SuperUserSchema = Schema(
 			lat: { type: Number },
 			lng: { type: Number },
 		},
+		linkedTenants: [
+			{
+				type: Schema.Types.ObjectId,
+				ref: 'SuperUser',
+			},
+		],
 		state: {
 			type: Boolean,
 			default: true,

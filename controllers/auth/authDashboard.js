@@ -2,6 +2,7 @@ const bcryptjs = require('bcryptjs');
 const { User, Role, Client, SuperUser } = require('../../models');
 const jwt = require('jsonwebtoken');
 const { logger } = require('../../helpers/logger');
+const { isAdminOrAbove } = require('../../helpers/roleHierarchy');
 
 const loginDashboard = async (req, res) => {
 	const cookies = req.cookies;
@@ -115,14 +116,9 @@ const loginDashboard = async (req, res) => {
 			});
 		}
 
-		const isSuperAdmin =
-			role?.role === 'SUPER_ADMIN_ROLE' ||
-			role?.role === process.env.SUPER_ADMIN_ROLE;
-		const isAdmin =
-			role?.role === process.env.ADMIN_ROLE ||
-			role?.role === 'ADMIN_ROLE' ||
-			isSuperAdmin;
-		const permissions = isSuperAdmin ? ['*'] : isAdmin ? ['*'] : (role?.permissions || []);
+		const permissions = isAdminOrAbove(role?.role)
+			? ['*']
+			: role?.permissions || [];
 
 		// Verificar la contraseña
 		const validPassword = await bcryptjs.compare(password, foundUser.password);
@@ -325,14 +321,9 @@ const refreshDashboard = async (req, res) => {
 				});
 			}
 
-			const isSuperAdmin =
-				role?.role === 'SUPER_ADMIN_ROLE' ||
-				role?.role === process.env.SUPER_ADMIN_ROLE;
-			const isAdmin =
-				role?.role === process.env.ADMIN_ROLE ||
-				role?.role === 'ADMIN_ROLE' ||
-				isSuperAdmin;
-			const permissions = isSuperAdmin ? ['*'] : isAdmin ? ['*'] : (role?.permissions || []);
+			const permissions = isAdminOrAbove(role?.role)
+				? ['*']
+				: role?.permissions || [];
 
 			const accessToken = jwt.sign(
 				{

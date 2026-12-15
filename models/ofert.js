@@ -10,6 +10,7 @@ const OfertSchema = Schema(
 		state: { type: Boolean, default: true },
 		basePrice: { type: Number }, // consumidor final
 		retailPrice: { type: Number },
+		maxDiscount: { type: Number, default: null }, // % máximo de descuento permitido en TPV (null = usa tope global)
 		prices: [
 			{
 				price1: { type: Number },

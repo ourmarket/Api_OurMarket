@@ -10,6 +10,7 @@ const {
 } = require('../models');
 const bcryptjs = require('bcryptjs');
 const { getTokenData } = require('../helpers');
+const { getSuperUserFromRequest } = require('../helpers/getSuperUserFromRequest');
 const { logger } = require('../helpers/logger');
 
 const getClients = async (req, res = response) => {
@@ -422,15 +423,17 @@ const deleteSimpleClient = async (req, res = response) => {
 };
 const getClientQuantity = async (req, res = response) => {
 	try {
-		const jwt =
-			req.cookies.jwt_dashboard ||
-			req.cookies.jwt_tpv ||
-			req.cookies.jwt_deliveryApp;
-		const tokenData = getTokenData(jwt);
+		const { superUserId, forbidden } = await getSuperUserFromRequest(req);
+		if (forbidden) {
+			return res.status(403).json({ ok: false, status: 403, msg: 'No tiene permiso para acceder a este negocio' });
+		}
+		if (!superUserId) {
+			return res.status(401).json({ ok: false, status: 401, msg: 'SuperUser no autenticado' });
+		}
 
 		const clients = await Client.find({
 			state: true,
-			superUser: tokenData.UserInfo.superUser,
+			superUser: superUserId,
 		});
 
 		return res.status(200).json({

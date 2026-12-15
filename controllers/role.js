@@ -1,27 +1,52 @@
 const { response } = require('express');
 const { Role } = require('../models');
 const { logger } = require('../helpers/logger');
+const {
+	CUSTOM_EMPLOYEE_DEFAULT_LEVEL,
+	getRoleLevel,
+	isSystemRole,
+	isSuperAdminRoleCode,
+	getForbiddenPermissionsForActor,
+} = require('../helpers/roleHierarchy');
 
-/* 
-Estos controladores son generales para todos los clientes
+/*
+Estos controladores gestionan roles y permisos con jerarquía estricta:
+- SUPER_ADMIN_ROLE (100): acceso total global
+- CEO_ROLE (80): acceso total a su tenant y negocios asociados
+- ADMIN_ROLE (60): acceso total a su tenant local
+- Roles personalizados (20) / Cliente (0)
+Ningún rol puede ver/asignar/editar roles ni permisos superiores a su nivel.
 */
 
 const getRoles = async (req, res = response) => {
 	try {
 		const { limit = 1000, from = 0 } = req.query;
+		const actorLevel = getRoleLevel(req.role);
 		const query = { state: { $ne: false } };
 
-		const [total, roles] = await Promise.all([
-			Role.countDocuments(query),
-			Role.find(query).skip(Number(from)).limit(Number(limit)),
-		]);
+		const allRoles = await Role.find(query)
+			.skip(Number(from))
+			.limit(Number(limit));
+
+		// Filtrar estrictamente: ningún rol puede listar roles superiores a su propio nivel
+		const visibleRoles = allRoles
+			.filter((r) => getRoleLevel(r) <= actorLevel)
+			.map((r) => {
+				const obj = r.toObject ? r.toObject() : r;
+				return {
+					...obj,
+					level: getRoleLevel(obj),
+					isSystem: isSystemRole(obj),
+				};
+			})
+			.sort((a, b) => b.level - a.level);
 
 		res.status(200).json({
 			ok: true,
 			status: 200,
-			total,
+			total: visibleRoles.length,
 			data: {
-				roles,
+				roles: visibleRoles,
 			},
 		});
 	} catch (error) {
@@ -39,11 +64,31 @@ const getRole = async (req, res = response) => {
 		const { id } = req.params;
 		const role = await Role.findById(id);
 
+		if (!role) {
+			return res.status(404).json({
+				ok: false,
+				status: 404,
+				msg: 'Rol no encontrado',
+			});
+		}
+
+		if (getRoleLevel(role) > getRoleLevel(req.role)) {
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: 'No tiene permisos para consultar un rol superior a su nivel',
+			});
+		}
+
 		res.status(200).json({
 			ok: true,
 			status: 200,
 			data: {
-				role,
+				role: {
+					...role.toObject(),
+					level: getRoleLevel(role),
+					isSystem: isSystemRole(role),
+				},
 			},
 		});
 	} catch (error) {
@@ -72,6 +117,23 @@ const postRole = async (req, res = response) => {
 			formattedRole = `${formattedRole}_ROLE`;
 		}
 
+		if (isSystemRole(formattedRole)) {
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: `El código "${formattedRole}" está reservado para un rol del sistema`,
+			});
+		}
+
+		const forbiddenPerms = getForbiddenPermissionsForActor(req.role, permissions);
+		if (forbiddenPerms.length > 0) {
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: `No puede asignar permisos superiores a su nivel: ${forbiddenPerms.join(', ')}`,
+			});
+		}
+
 		const roleDB = await Role.findOne({ role: formattedRole });
 		if (roleDB) {
 			return res.status(400).json({
@@ -83,8 +145,9 @@ const postRole = async (req, res = response) => {
 		const role = new Role({
 			role: formattedRole,
 			es: es ? es.trim() : formattedRole,
-			type,
-			permissions,
+			type: type === 'client' ? 'client' : 'employee',
+			level: type === 'client' ? 0 : CUSTOM_EMPLOYEE_DEFAULT_LEVEL,
+			permissions: Array.isArray(permissions) ? permissions : [],
 			state: true,
 		});
 
@@ -94,7 +157,11 @@ const postRole = async (req, res = response) => {
 			ok: true,
 			status: 200,
 			data: {
-				role,
+				role: {
+					...role.toObject(),
+					level: getRoleLevel(role),
+					isSystem: false,
+				},
 			},
 		});
 	} catch (error) {
@@ -121,18 +188,74 @@ const putRole = async (req, res = response) => {
 			});
 		}
 
-		const isImmutable =
-			currentRole.role === 'SUPER_ADMIN_ROLE' ||
-			currentRole.role === 'ADMIN_ROLE' ||
-			currentRole.role === 'CLIENT_ROLE' ||
-			currentRole.type === 'client';
+		const actorLevel = getRoleLevel(req.role);
+		const targetLevel = getRoleLevel(currentRole);
+		const systemRole = isSystemRole(currentRole);
+
+		// Ningún rol puede modificar un rol superior o igual (salvo Super Admin sobre nombres visibles)
+		if (targetLevel > actorLevel) {
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: 'No tiene permisos para modificar un rol superior a su nivel',
+			});
+		}
+
+		if (systemRole) {
+			if (!isSuperAdminRoleCode(req.role)) {
+				return res.status(403).json({
+					ok: false,
+					status: 403,
+					msg: 'Los roles base del sistema (Super Administrador, CEO, Administrador y Cliente) no pueden ser modificados por su nivel',
+				});
+			}
+
+			// Incluso Super Admin solo puede ajustar el nombre visible de un rol del sistema, no su código/jerarquía
+			const updateData = {};
+			if (es !== undefined && String(es).trim()) {
+				updateData.es = String(es).trim();
+			}
+			const role = await Role.findByIdAndUpdate(id, updateData, { new: true });
+			return res.status(200).json({
+				ok: true,
+				status: 200,
+				data: {
+					role: {
+						...role.toObject(),
+						level: getRoleLevel(role),
+						isSystem: true,
+					},
+				},
+			});
+		}
+
+		// Validar techo de permisos al editar un rol personalizado
+		if (permissions !== undefined) {
+			const forbiddenPerms = getForbiddenPermissionsForActor(req.role, permissions);
+			if (forbiddenPerms.length > 0) {
+				return res.status(403).json({
+					ok: false,
+					status: 403,
+					msg: `No puede asignar permisos superiores a su nivel: ${forbiddenPerms.join(', ')}`,
+				});
+			}
+		}
+
+		// Evitar renombrar código de un rol personalizado hacia un código de sistema reservado
+		if (code !== undefined && isSystemRole(code)) {
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: `El código "${code}" está reservado para un rol del sistema`,
+			});
+		}
 
 		const updateData = {};
 		if (es !== undefined) updateData.es = es;
 		if (permissions !== undefined) updateData.permissions = permissions;
-		if (state !== undefined && !isImmutable) updateData.state = state;
-		if (type !== undefined && !isImmutable) updateData.type = type;
-		if (code !== undefined && !isImmutable) updateData.role = code;
+		if (state !== undefined) updateData.state = state;
+		if (type !== undefined) updateData.type = type;
+		if (code !== undefined) updateData.role = code;
 
 		const role = await Role.findByIdAndUpdate(id, updateData, { new: true });
 
@@ -140,7 +263,11 @@ const putRole = async (req, res = response) => {
 			ok: true,
 			status: 200,
 			data: {
-				role,
+				role: {
+					...role.toObject(),
+					level: getRoleLevel(role),
+					isSystem: false,
+				},
 			},
 		});
 	} catch (error) {
@@ -166,17 +293,19 @@ const deleteRole = async (req, res = response) => {
 			});
 		}
 
-		const isImmutable =
-			currentRole.role === 'SUPER_ADMIN_ROLE' ||
-			currentRole.role === 'ADMIN_ROLE' ||
-			currentRole.role === 'CLIENT_ROLE' ||
-			currentRole.type === 'client';
-
-		if (isImmutable) {
+		if (isSystemRole(currentRole)) {
 			return res.status(400).json({
 				ok: false,
 				status: 400,
-				msg: 'Los roles de Super Administrador, Administrador y Cliente son del sistema y no pueden eliminarse',
+				msg: 'Los roles de Super Administrador, CEO, Administrador y Cliente son del sistema y no pueden eliminarse',
+			});
+		}
+
+		if (getRoleLevel(currentRole) >= getRoleLevel(req.role)) {
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: 'No tiene permisos para eliminar un rol igual o superior a su nivel',
 			});
 		}
 

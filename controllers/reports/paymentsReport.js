@@ -1,26 +1,27 @@
 /* eslint-disable no-unreachable */
 const { response } = require('express');
 const { Order } = require('../../models');
-const { getTokenData } = require('../../helpers');
+const { getSuperUserFromRequest } = require('../../helpers/getSuperUserFromRequest');
 const { logger } = require('../../helpers/logger');
 const { convertToDate } = require('../../helpers/convertToDate');
-const { ObjectId } = require('mongoose').Types;
 
 // total pagos por rango de días
 const paymentByLastXdayReport = async (req, res = response) => {
 	try {
 		const { days } = req.query;
-		const jwt =
-			req.cookies.jwt_dashboard ||
-			req.cookies.jwt_tpv ||
-			req.cookies.jwt_deliveryApp;
-		const tokenData = getTokenData(jwt);
+		const { superUserObjectId, forbidden } = await getSuperUserFromRequest(req);
+		if (forbidden) {
+			return res.status(403).json({ ok: false, status: 403, msg: 'No tiene permiso para acceder a este negocio' });
+		}
+		if (!superUserObjectId) {
+			return res.status(401).json({ ok: false, status: 401, msg: 'SuperUser no autenticado' });
+		}
 
 		const report = await Order.aggregate([
 			{
 				$match: {
 					state: true,
-					superUser: new ObjectId(tokenData.UserInfo.superUser),
+					superUser: superUserObjectId,
 					deliveryDate: {
 						$gte: new Date(new Date().setDate(new Date().getDate() - +days)),
 					},

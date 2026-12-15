@@ -1,11 +1,37 @@
 const { response, request } = require('express');
 const bcryptjs = require('bcryptjs');
 const { getToken, getTokenData } = require('../helpers');
-const { User } = require('../models');
+const { getSuperUserFromRequest } = require('../helpers/getSuperUserFromRequest');
+const {
+	canAssignRole,
+	canManageUser,
+	isAdminOrAbove,
+	isCeoOrAbove,
+	isSuperAdminRoleCode,
+} = require('../helpers/roleHierarchy');
+const { User, Role, SuperUser } = require('../models');
 const { v4: uuidv4 } = require('uuid');
 const { sendEmail } = require('../config/nodemailer');
 const { getEmailTemplate } = require('../template/emailTemplate');
 const { logger } = require('../helpers/logger');
+
+const isTenantWithinActorScope = async (actorRole, ownSuperUserId, targetSuperUserId) => {
+	if (!targetSuperUserId) return true;
+	if (isSuperAdminRoleCode(actorRole)) return true;
+	if (!ownSuperUserId) return false;
+
+	const ownId = String(ownSuperUserId);
+	const targetId = String(targetSuperUserId);
+	if (ownId === targetId) return true;
+
+	if (isCeoOrAbove(actorRole)) {
+		const ownTenant = await SuperUser.findById(ownId).select('linkedTenants');
+		const linkedIds = (ownTenant?.linkedTenants || []).map((id) => String(id));
+		return linkedIds.includes(targetId);
+	}
+
+	return false;
+};
 /* 
 superUser en la creación de un nuevo usuario debe enviarse a traves del cliente, 
 dentro de los datos enviados via POST.
@@ -13,16 +39,26 @@ dentro de los datos enviados via POST.
 
 const getUsers = async (req = request, res = response) => {
 	try {
-		const jwt =
-			req.cookies.jwt_dashboard ||
-			req.cookies.jwt_tpv ||
-			req.cookies.jwt_deliveryApp;
-		const tokenData = getTokenData(jwt);
+		const { superUserId, forbidden } = await getSuperUserFromRequest(req);
+		if (forbidden) {
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: 'No tiene permiso para consultar usuarios de este negocio',
+			});
+		}
+		if (!superUserId) {
+			return res.status(401).json({
+				ok: false,
+				status: 401,
+				msg: 'SuperUser no autenticado',
+			});
+		}
 
 		const users = await User.find({
 			state: true,
-			superUser: tokenData.UserInfo.superUser,
-		}).populate('role', ['role', 'type', 'es']);
+			superUser: superUserId,
+		}).populate('role', ['role', 'type', 'es', 'level']);
 
 		res.status(200).json({
 			ok: true,
@@ -67,6 +103,42 @@ const getUser = async (req, res = response) => {
 const postUser = async (req, res = response) => {
 	try {
 		const { state, password, email, ...body } = req.body;
+
+		// Validar jerarquía de roles y alcance de tenant (evitar escalación de privilegios)
+		const actor = await getSuperUserFromRequest(req, { allowTenantOverride: false });
+		const targetRoleDoc = body.role ? await Role.findById(body.role) : null;
+		const isBootstrapAdminRoute = req.originalUrl?.includes('/user/admin');
+
+		if (actor.userId && actor.role) {
+			if (targetRoleDoc && !canAssignRole(actor.role, targetRoleDoc)) {
+				return res.status(403).json({
+					ok: false,
+					status: 403,
+					msg: `No tiene permisos para crear un usuario con rol superior a su nivel (${targetRoleDoc.es || targetRoleDoc.role})`,
+				});
+			}
+
+			if (body.superUser) {
+				const allowedTenant = await isTenantWithinActorScope(
+					actor.role,
+					actor.ownSuperUserId,
+					body.superUser
+				);
+				if (!allowedTenant) {
+					return res.status(403).json({
+						ok: false,
+						status: 403,
+						msg: 'No tiene permisos para crear usuarios en un negocio fuera de su alcance',
+					});
+				}
+			}
+		} else if (!isBootstrapAdminRoute && targetRoleDoc && isAdminOrAbove(targetRoleDoc)) {
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: 'No está permitido registrar usuarios administrativos sin autenticación',
+			});
+		}
 
 		const salt = bcryptjs.genSaltSync();
 		const newPassword = bcryptjs.hashSync(password, salt);
@@ -120,7 +192,68 @@ const postUser = async (req, res = response) => {
 const putUser = async (req, res = response) => {
 	try {
 		const { id } = req.params;
-		const { _id, password, google, ...resto } = req.body;
+		const { _id, password, google, superUser: bodySuperUser, ...resto } = req.body;
+
+		const actorRole = req.role;
+		const actorUserId = req.user ? String(req.user) : null;
+		const actorOwnSuperUser = req.superUser ? String(req.superUser) : null;
+
+		const targetUser = await User.findById(id).populate('role');
+		if (!targetUser) {
+			return res.status(404).json({
+				ok: false,
+				status: 404,
+				msg: 'Usuario no encontrado',
+			});
+		}
+
+		// Validar alcance de tenant
+		const allowedTenant = await isTenantWithinActorScope(
+			actorRole,
+			actorOwnSuperUser,
+			targetUser.superUser
+		);
+		if (!allowedTenant) {
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: 'No tiene permisos para modificar usuarios de otro negocio',
+			});
+		}
+
+		// No se puede modificar a un usuario con rol superior al propio
+		const isSelf = actorUserId && String(targetUser._id) === actorUserId;
+		if (!isSelf && !canManageUser(actorRole, targetUser.role)) {
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: `No tiene permisos para modificar a un usuario con rol superior (${targetUser.role?.es || targetUser.role?.role})`,
+			});
+		}
+
+		// Si intenta asignar o cambiar el rol, validar estrictamente la jerarquía (anti-escalación)
+		if (resto.role) {
+			const newRoleDoc = await Role.findById(resto.role);
+			if (!newRoleDoc) {
+				return res.status(400).json({
+					ok: false,
+					status: 400,
+					msg: 'El rol seleccionado no existe',
+				});
+			}
+
+			if (!canAssignRole(actorRole, newRoleDoc)) {
+				return res.status(403).json({
+					ok: false,
+					status: 403,
+					msg: `Acción denegada: no puede asignar un rol superior a su nivel (${newRoleDoc.es || newRoleDoc.role})`,
+				});
+			}
+		}
+
+		if (bodySuperUser && isSuperAdminRoleCode(actorRole)) {
+			resto.superUser = bodySuperUser;
+		}
 
 		if (password) {
 			// Encriptar la contraseña
@@ -128,7 +261,7 @@ const putUser = async (req, res = response) => {
 			resto.password = bcryptjs.hashSync(password, salt);
 		}
 
-		const user = await User.findByIdAndUpdate(id, resto);
+		const user = await User.findByIdAndUpdate(id, resto, { new: true });
 
 		res.status(200).json({
 			ok: true,
@@ -149,7 +282,64 @@ const putUser = async (req, res = response) => {
 const patchUser = async (req, res = response) => {
 	try {
 		const { id } = req.params;
-		const { _id, password, google, email, ...resto } = req.body;
+		const { _id, password, google, email, superUser: bodySuperUser, ...resto } = req.body;
+
+		const actorRole = req.role;
+		const actorUserId = req.user ? String(req.user) : null;
+		const actorOwnSuperUser = req.superUser ? String(req.superUser) : null;
+
+		const targetUser = await User.findById(id).populate('role');
+		if (!targetUser) {
+			return res.status(404).json({
+				ok: false,
+				status: 404,
+				msg: 'Usuario no encontrado',
+			});
+		}
+
+		const allowedTenant = await isTenantWithinActorScope(
+			actorRole,
+			actorOwnSuperUser,
+			targetUser.superUser
+		);
+		if (!allowedTenant) {
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: 'No tiene permisos para modificar usuarios de otro negocio',
+			});
+		}
+
+		const isSelf = actorUserId && String(targetUser._id) === actorUserId;
+		if (!isSelf && !canManageUser(actorRole, targetUser.role)) {
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: `No tiene permisos para modificar a un usuario con rol superior (${targetUser.role?.es || targetUser.role?.role})`,
+			});
+		}
+
+		if (resto.role) {
+			const newRoleDoc = await Role.findById(resto.role);
+			if (!newRoleDoc) {
+				return res.status(400).json({
+					ok: false,
+					status: 400,
+					msg: 'El rol seleccionado no existe',
+				});
+			}
+			if (!canAssignRole(actorRole, newRoleDoc)) {
+				return res.status(403).json({
+					ok: false,
+					status: 403,
+					msg: `Acción denegada: no puede asignar un rol superior a su nivel (${newRoleDoc.es || newRoleDoc.role})`,
+				});
+			}
+		}
+
+		if (bodySuperUser && isSuperAdminRoleCode(actorRole)) {
+			resto.superUser = bodySuperUser;
+		}
 
 		if (password) {
 			// Encriptar la contraseña
@@ -157,7 +347,7 @@ const patchUser = async (req, res = response) => {
 			resto.password = bcryptjs.hashSync(password, salt);
 		}
 
-		const user = await User.findByIdAndUpdate(id, resto);
+		const user = await User.findByIdAndUpdate(id, resto, { new: true });
 
 		res.status(200).json({
 			ok: true,
@@ -179,6 +369,39 @@ const patchUser = async (req, res = response) => {
 const deleteUser = async (req, res = response) => {
 	try {
 		const { id } = req.params;
+		const actorRole = req.role;
+		const actorOwnSuperUser = req.superUser ? String(req.superUser) : null;
+
+		const targetUser = await User.findById(id).populate('role');
+		if (!targetUser) {
+			return res.status(404).json({
+				ok: false,
+				status: 404,
+				msg: 'Usuario no encontrado',
+			});
+		}
+
+		const allowedTenant = await isTenantWithinActorScope(
+			actorRole,
+			actorOwnSuperUser,
+			targetUser.superUser
+		);
+		if (!allowedTenant) {
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: 'No tiene permisos para eliminar usuarios de otro negocio',
+			});
+		}
+
+		if (!canManageUser(actorRole, targetUser.role)) {
+			return res.status(403).json({
+				ok: false,
+				status: 403,
+				msg: `No tiene permisos para eliminar a un usuario con rol superior (${targetUser.role?.es || targetUser.role?.role})`,
+			});
+		}
+
 		await User.findByIdAndUpdate(id, { state: false });
 
 		res.status(200).json({

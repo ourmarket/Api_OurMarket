@@ -1,4 +1,9 @@
 const { response } = require('express');
+const {
+	isAdminOrAbove,
+	isCeoOrAbove,
+	isSuperAdminRoleCode,
+} = require('../helpers/roleHierarchy');
 
 const isAdminRole = async (req, res = response, next) => {
 	if (!req.user) {
@@ -9,16 +14,30 @@ const isAdminRole = async (req, res = response, next) => {
 
 	const role = req.role;
 
-	const isSuperAdmin =
-		role === 'SUPER_ADMIN_ROLE' ||
-		role === process.env.SUPER_ADMIN_ROLE;
-	const isAdmin =
-		role === 'ADMIN_ROLE' ||
-		role === process.env.ADMIN_ROLE;
+	if (!isAdminOrAbove(role)) {
+		return res.status(403).json({
+			ok: false,
+			msg: `No tiene permisos administrativos - Rol actual: ${role}`,
+		});
+	}
 
-	if (!isAdmin && !isSuperAdmin) {
-		return res.status(401).json({
-			msg: `No es administrador - No puede hacer esto - ${role}`,
+	next();
+};
+
+const isCeoOrSuperAdminRole = async (req, res = response, next) => {
+	if (!req.user) {
+		return res.status(500).json({
+			ok: false,
+			msg: 'Se quiere verificar el role sin validar el token primero',
+		});
+	}
+
+	const role = req.role;
+
+	if (!isCeoOrAbove(role)) {
+		return res.status(403).json({
+			ok: false,
+			msg: 'Acceso denegado: Se requiere rol de CEO o Super Administrador',
 		});
 	}
 
@@ -35,11 +54,7 @@ const isSuperAdminRole = async (req, res = response, next) => {
 
 	const role = req.role;
 
-	const isSuperAdmin =
-		role === 'SUPER_ADMIN_ROLE' ||
-		role === process.env.SUPER_ADMIN_ROLE;
-
-	if (!isSuperAdmin) {
+	if (!isSuperAdminRoleCode(role)) {
 		return res.status(403).json({
 			ok: false,
 			msg: 'Acceso denegado: Se requiere rol de Super Administrador del sistema',
@@ -57,9 +72,11 @@ const haveRole = (...roles) => {
 			});
 		}
 
-		if (!roles.includes(req.user.rol)) {
-			return res.status(401).json({
-				msg: `El servicio requiere uno de estos roles ${roles}`,
+		const currentRole = req.role || req.user?.rol;
+		if (!roles.includes(currentRole)) {
+			return res.status(403).json({
+				ok: false,
+				msg: `El servicio requiere uno de estos roles: ${roles.join(', ')}`,
 			});
 		}
 
@@ -69,6 +86,7 @@ const haveRole = (...roles) => {
 
 module.exports = {
 	isAdminRole,
+	isCeoOrSuperAdminRole,
 	isSuperAdminRole,
 	haveRole,
 };

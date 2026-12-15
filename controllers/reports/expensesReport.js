@@ -228,7 +228,10 @@ const getTotalExpensesReport = async (req, res = response) => {
 // por mes
 const getByMonthExpensesReport = async (req, res = response) => {
 	try {
-		const { superUserObjectId } = await getSuperUserFromRequest(req);
+		const { superUserObjectId, forbidden } = await getSuperUserFromRequest(req);
+		if (forbidden) {
+			return res.status(403).json({ ok: false, status: 403, msg: 'No tiene permiso para acceder a este negocio' });
+		}
 		if (!superUserObjectId) {
 			return res.status(401).json({ ok: false, status: 401, msg: 'SuperUser no autenticado' });
 		}
